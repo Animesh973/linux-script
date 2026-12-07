@@ -1,0 +1,19 @@
+
+version: 0.2
+
+phases:
+  install:
+    commands:
+      - echo "Installing required packages"
+      - apt-get update
+      - apt-get install -y curl unzip jq
+
+  build:
+    commands:
+      - echo "Starting AWS automation"
+      - chmod +x auto.sh
+      - bash auto.sh
+
+  post_build:
+    commands:
+      - echo "Automation finished successfully"
