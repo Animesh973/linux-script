@@ -1,0 +1,26 @@
+
+name: Linux Script CI/CD
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Execute Linux Script
+    runs-on: [self-hosted, linux, x64]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Validate Shell Script
+        run: bash -n auto.sh
+
+      - name: Set Script Permissions
+        run: chmod +x auto.sh
+
+      - name: Execute AWS Automation
+        run: ./auto.sh
