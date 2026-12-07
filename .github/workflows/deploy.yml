@@ -32,7 +32,7 @@ jobs:
       - name: Verify AWS Authentication
         run: aws sts get-caller-identity
       
-      - name: SSH key
+      - name: Private SSH key
         run: |
           printf '%s\n' "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > devops-key.pem
           chmod 400 devops-key.pem
