@@ -36,6 +36,8 @@ jobs:
         run: |
           printf '%s\n' "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > devops-key.pem
           chmod 400 devops-key.pem
+          
+          ssh-keygen -y -f devops-key.pem > /dev/null
 
       - name: Execute Auto Script
         run: |
