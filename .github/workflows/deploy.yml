@@ -1,45 +1,28 @@
 
-name: Linux Script
+name: Run AWS Infrastructure Automation
 
 on:
-  push:
-    branches:
-      - main
-
   workflow_dispatch:
 
-permissions:
-  contents: read
-
 jobs:
-  deploy:
+  create-infrastructure:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout Repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate Shell Script
-        run: bash -n auto.sh
-
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v6
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ap-southeast-2
 
-      - name: Verify AWS Authentication
+      - name: Verify AWS identity
         run: aws sts get-caller-identity
-      
-      - name: Private SSH key
-        run: |
-          printf '%s\n' "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > devops-key.pem
-          chmod 400 devops-key.pem
-          
-          ssh-keygen -y -f devops-key.pem > /dev/null
 
-      - name: Execute Auto Script
+      - name: Execute auto.sh
         run: |
           chmod +x auto.sh
-          ./auto.sh
+          bash auto.sh
