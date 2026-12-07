@@ -1,0 +1,25 @@
+name: Linux Script
+on:
+   branch: main
+
+permission:
+   contents: read
+
+jobs:
+   deploy:
+     name: Run Linux Script
+     runs on: [self-hosted, linux, x64]
+
+steps:
+ - name: Check Repo
+   uses: actions/checkout@v4
+
+ - name: Execute Script
+   uses: bash -n auto.sh
+
+ - name: permission
+   uses: chmod +x auto.sh
+
+ - name: Run the Script
+   uses: ./auto.sh
+
