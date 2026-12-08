@@ -1,22 +1,32 @@
-
 name: Linux Script
 
 on:
   workflow_dispatch:
+    inputs:
+      action:
+        description: Select the AWS infrastructure operation
+        required: true
+        type: choice
+        options:
+          - create
+          - destroy
+        default: create
 
 permissions:
   contents: read
 
 jobs:
-  deploy:
+  infrastructure:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Validate Shell Script
-        run: bash -n auto.sh
+      - name: Validate Shell Scripts
+        run: |
+          bash -n auto.sh
+          bash -n destroy.sh
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v6
@@ -27,15 +37,29 @@ jobs:
 
       - name: Verify AWS Authentication
         run: aws sts get-caller-identity
-      
-      - name: Private SSH key
-        run: |
-          printf '%s\n' "${{ secrets.EC2_SSH_PRIVATE_KEY }}" > devops-key.pem
-          chmod 400 devops-key.pem
-          
-          ssh-keygen -y -f devops-key.pem > /dev/null
 
-      - name: Execute Auto Script
+      - name: Prepare Private SSH Key
+        if: ${{ inputs.action == 'create' }}
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          if [ -z "$EC2_SSH_PRIVATE_KEY" ]; then
+            echo "EC2_SSH_PRIVATE_KEY secret is missing."
+            exit 1
+          fi
+
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$HOME/devops-key.pem"
+          chmod 400 "$HOME/devops-key.pem"
+          ssh-keygen -y -f "$HOME/devops-key.pem" > /dev/null
+
+      - name: Execute Create Script
+        if: ${{ inputs.action == 'create' }}
         run: |
           chmod +x auto.sh
-          ./auto.sh
+          bash auto.sh
+
+      - name: Execute Destroy Script
+        if: ${{ inputs.action == 'destroy' }}
+        run: |
+          chmod +x destroy.sh
+          bash destroy.sh
