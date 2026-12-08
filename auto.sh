@@ -112,6 +112,42 @@ else
 fi
 echo "AWS login ok"
 
+# ---------- identify and protect the AWS account ----------
+IDENTITY_JSON=$(aws sts get-caller-identity --output json)
+ACCOUNT_ID=$(printf '%s' "$IDENTITY_JSON" | jq -r '.Account')
+CALLER_ARN=$(printf '%s' "$IDENTITY_JSON" | jq -r '.Arn')
+ACTIVE_PROFILE="${AWS_PROFILE:-default}"
+
+echo ""
+echo "========== AWS TARGET DETECTED =========="
+echo "Account ID : $ACCOUNT_ID"
+echo "Caller ARN : $CALLER_ARN"
+echo "Region     : $REGION"
+echo "Profile    : $ACTIVE_PROFILE"
+
+# Optional safety lock. Set EXPECTED_AWS_ACCOUNT_ID to prevent running
+# this script against an unintended AWS account.
+if [ -n "${EXPECTED_AWS_ACCOUNT_ID:-}" ] && [ "$ACCOUNT_ID" != "$EXPECTED_AWS_ACCOUNT_ID" ]; then
+    echo "ERROR: Wrong AWS account. Expected $EXPECTED_AWS_ACCOUNT_ID but credentials point to $ACCOUNT_ID."
+    echo "Switch AWS profile/role or correct EXPECTED_AWS_ACCOUNT_ID, then run again."
+    exit 1
+fi
+
+# Interactive users must confirm the detected account. Automation should
+# set EXPECTED_AWS_ACCOUNT_ID explicitly (for example, in GitHub Actions).
+if [ -t 0 ]; then
+    read -r -p "Continue using AWS account $ACCOUNT_ID in $REGION? [y/N]: " CONFIRM_ACCOUNT
+    case "$CONFIRM_ACCOUNT" in
+        y|Y|yes|YES) ;;
+        *) echo "Cancelled. No AWS resources were changed."; exit 1 ;;
+    esac
+else
+    if [ -z "${EXPECTED_AWS_ACCOUNT_ID:-}" ]; then
+        echo "ERROR: Non-interactive run detected (for example, GitHub Actions)."
+        echo "Set EXPECTED_AWS_ACCOUNT_ID to the AWS account this workflow is allowed to use."
+        exit 1
+    fi
+fi
 
 # ---------- delete part ----------
 if [ "$1" == "delete" ]; then
@@ -401,19 +437,71 @@ fi
 
 
 # ---------- security groups ----------
-# Prefer the actual SSH client address when this script is run over SSH.
-# Otherwise use the public egress IP of the machine running this script.
-CLIENT_IP="${SSH_CLIENT%% *}"
-if ! [[ "$CLIENT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    CLIENT_IP=$(curl -fsS --max-time 10 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]' || true)
+# Find the public IP of the computer that is running this script.
+# Each laptop running the script locally detects its own public IP.
+# GitHub Actions must use SSH_ALLOWED_CIDR because the runner IP is not
+# the same as the user's laptop IP.
+is_valid_ipv4() {
+    local ip="$1" part
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r -a parts <<< "$ip"
+    for part in "${parts[@]}"; do
+        (( part >= 0 && part <= 255 )) || return 1
+    done
+}
+
+if [ -n "${SSH_ALLOWED_CIDR:-}" ]; then
+    # Use an explicitly supplied address (recommended for CI/CD).
+    :
+elif [ "${GITHUB_ACTIONS:-false}" = "true" ]; then
+    echo "ERROR: GitHub Actions cannot automatically know your laptop's public IP."
+    echo "Add a GitHub Actions secret named SSH_ALLOWED_CIDR with your laptop IP and /32."
+    echo "Example value: 203.0.113.10/32"
+    exit 1
+else
+    CLIENT_IP="${SSH_CLIENT%% *}"
+
+    # SSH_CLIENT is available when running this script through an SSH session.
+    # Otherwise, detect the public IP of the current laptop/network.
+    if ! is_valid_ipv4 "$CLIENT_IP"; then
+        CLIENT_IP=$(curl -fsS --max-time 10 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+
+    if ! is_valid_ipv4 "$CLIENT_IP"; then
+        echo "Could not automatically detect your public IPv4 address."
+        read -r -p "Enter your public IPv4 address (without /32): " CLIENT_IP
+    else
+        echo ""
+        echo "Detected public IP for this computer: $CLIENT_IP"
+        read -r -p "Use this IP for SSH access? [Y/n]: " CONFIRM_IP
+        if [[ "$CONFIRM_IP" =~ ^[Nn]$ ]]; then
+            read -r -p "Enter the correct public IPv4 address (without /32): " CLIENT_IP
+        fi
+    fi
+
+    if ! is_valid_ipv4 "$CLIENT_IP"; then
+        echo "ERROR: '$CLIENT_IP' is not a valid IPv4 address."
+        exit 1
+    fi
+    SSH_ALLOWED_CIDR="$CLIENT_IP/32"
 fi
-if ! [[ "$CLIENT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-    echo "ERROR: Could not determine the IPv4 address allowed to SSH to the Bastion."
-    echo "Set SSH_ALLOWED_CIDR to your public IPv4 CIDR, for example SSH_ALLOWED_CIDR=203.0.113.10/32."
+
+# SSH access must be restricted to one IPv4 address (/32).
+if [[ "$SSH_ALLOWED_CIDR" =~ ^(([0-9]{1,3}\.){3}[0-9]{1,3})/32$ ]]; then
+    CHECK_IP="${BASH_REMATCH[1]}"
+    if ! is_valid_ipv4 "$CHECK_IP"; then
+        echo "ERROR: SSH_ALLOWED_CIDR contains an invalid IPv4 address."
+        exit 1
+    fi
+else
+    echo "ERROR: SSH_ALLOWED_CIDR must be one IPv4 address ending in /32."
+    echo "Example: SSH_ALLOWED_CIDR=203.0.113.10/32"
     exit 1
 fi
-SSH_ALLOWED_CIDR="${SSH_ALLOWED_CIDR:-$CLIENT_IP/32}"
-echo "Bastion SSH will be allowed from: $SSH_ALLOWED_CIDR"
+
+echo ""
+echo "The Bastion SSH rule will allow: $SSH_ALLOWED_CIDR"
+echo "The script will replace previous SSH source IP rules in its managed bastion-sg."
 
 SG_BASTION=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=bastion-sg" "Name=vpc-id,Values=$VPC1" --query "SecurityGroups[0].GroupId" --output text)
 if [ "$SG_BASTION" == "None" ]; then
@@ -422,8 +510,20 @@ if [ "$SG_BASTION" == "None" ]; then
 else
     echo "Bastion SG already exists: $SG_BASTION"
 fi
-# Add the correct SSH source rule. Do not open SSH to 0.0.0.0/0.
-aws ec2 authorize-security-group-ingress --group-id "$SG_BASTION" --protocol tcp --port 22 --cidr "$SSH_ALLOWED_CIDR" > /dev/null 2>&1 || true
+# Remove old SSH rules from this managed Bastion SG. This prevents a previous
+# GitHub runner IP (or an old laptop IP) from remaining as an SSH source.
+OLD_SSH_RULES=$(aws ec2 describe-security-group-rules \
+    --filters "Name=group-id,Values=$SG_BASTION" \
+    --query "SecurityGroupRules[?IsEgress==\`false\` && IpProtocol==\`tcp\` && FromPort==\`22\` && ToPort==\`22\`].SecurityGroupRuleId" \
+    --output text)
+if [ -n "$OLD_SSH_RULES" ] && [ "$OLD_SSH_RULES" != "None" ]; then
+    for RULE_ID in $OLD_SSH_RULES; do
+        aws ec2 revoke-security-group-ingress --group-id "$SG_BASTION" --security-group-rule-ids "$RULE_ID" > /dev/null
+    done
+fi
+
+# Add exactly the intended SSH source. Never open SSH to 0.0.0.0/0.
+aws ec2 authorize-security-group-ingress --group-id "$SG_BASTION" --protocol tcp --port 22 --cidr "$SSH_ALLOWED_CIDR" > /dev/null
 # proxy port 3128 only from our two vpcs
 aws ec2 authorize-security-group-ingress --group-id $SG_BASTION --protocol tcp --port 3128 --cidr 10.0.0.0/16 > /dev/null 2>&1 || true
 aws ec2 authorize-security-group-ingress --group-id $SG_BASTION --protocol tcp --port 3128 --cidr 10.1.0.0/16 > /dev/null 2>&1 || true
@@ -477,7 +577,7 @@ fi
 NEW_INSTANCE=0
 AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query "Parameter.Value" --output text)
 
-BASTION=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=bastion" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+BASTION=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC1" "Name=tag:Name,Values=bastion" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
 if [ "$BASTION" == "None" ]; then
     BASTION=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PUB1 --security-group-ids $SG_BASTION --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=bastion}]" --query "Instances[0].InstanceId" --output text)
     echo "Bastion launched: $BASTION"
@@ -485,6 +585,13 @@ if [ "$BASTION" == "None" ]; then
 else
     echo "Bastion already exists: $BASTION"
     EXISTING_BASTION_KEY=$(aws ec2 describe-instances --instance-ids "$BASTION" --query "Reservations[0].Instances[0].KeyName" --output text)
+    if [ "$EXISTING_BASTION_KEY" = "None" ] || [ -z "$EXISTING_BASTION_KEY" ]; then
+        echo "ERROR: Existing Bastion $BASTION has no EC2 key pair recorded (KeyName=None)."
+        echo "The script cannot prove that $KEY_FILE matches this instance's authorized_keys."
+        echo "Recover access using SSM or your existing administrator access, then install the public key derived from devops-key.pem."
+        echo "Alternatively, after confirming this is only the disposable project Bastion, rerun with REPLACE_BASTION_WITH_DEVOPS_KEY=1 to replace that Bastion."
+        exit 1
+    fi
     if [ "$EXISTING_BASTION_KEY" != "$KEY_NAME" ]; then
         LEGACY_KEY_FOUND=0
         for candidate in "$SCRIPT_DIR/$EXISTING_BASTION_KEY.pem" "$HOME/$EXISTING_BASTION_KEY.pem"; do
@@ -515,7 +622,7 @@ else
     fi
 fi
 
-P1=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=private-1" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+P1=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC1" "Name=tag:Name,Values=private-1" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
 if [ "$P1" == "None" ]; then
     P1=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PRIV1 --security-group-ids $SG_PRIV1 --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=private-1}]" --query "Instances[0].InstanceId" --output text)
     echo "Private-1 launched: $P1"
@@ -525,7 +632,7 @@ else
     aws ec2 associate-iam-instance-profile --instance-id $P1 --iam-instance-profile Name=ec2-s3-profile > /dev/null 2>&1 || true
 fi
 
-P2=$(aws ec2 describe-instances --filters "Name=tag:Name,Values=private-2" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+P2=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC2" "Name=tag:Name,Values=private-2" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
 if [ "$P2" == "None" ]; then
     P2=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PRIV2 --security-group-ids $SG_PRIV2 --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=private-2}]" --query "Instances[0].InstanceId" --output text)
     echo "Private-2 launched: $P2"
@@ -620,6 +727,11 @@ fi
 migrate_private_instance() {
     local instance_id="$1" label="$2" ip="$3" old_name old_key old_pub proxy
     old_name=$(get_instance_key_name "$instance_id")
+    if [ "$old_name" = "None" ] || [ -z "$old_name" ]; then
+        echo "ERROR: $label ($instance_id) has no EC2 key pair recorded (KeyName=None)."
+        echo "The script will not guess which private key can access it. Recover it with SSM or existing administrator access first."
+        return 1
+    fi
     if [ "$old_name" == "$KEY_NAME" ]; then
         echo "$label already uses $KEY_NAME"
         return 0
