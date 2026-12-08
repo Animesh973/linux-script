@@ -73,36 +73,8 @@ jobs:
           fi
 
           echo "AWS account verification successful: $ACTUAL_AWS_ACCOUNT_ID"
-      
-      - name: Check SSH Key Secret Format      
-        if: ${{ inputs.action == 'create' }}
-        shell: bash
-        env:
-          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
-        run: |
-          set -Eeuo pipefail
 
-          if [[ -z "${EC2_SSH_PRIVATE_KEY:-}" ]]; then
-            echo "SSH secret is empty."
-            exit 1
-          fi
-
-          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > /tmp/key-check.pem
-
-          echo "SSH secret is present."
-          echo "First line:"
-          head -n 1 /tmp/key-check.pem
-
-          echo "Last line:"
-          tail -n 1 /tmp/key-check.pem
-
-          echo "File size:"
-          wc -c < /tmp/key-check.pem
-
-          echo "Checking key format..."
-          ssh-keygen -y -f /tmp/key-check.pem > /dev/null
-
-      - name: Prepare Private SSH Key
+      - name: Prepare and Validate Private SSH Key
         if: ${{ inputs.action == 'create' }}
         shell: bash
         env:
@@ -111,16 +83,24 @@ jobs:
           set -Eeuo pipefail
           umask 077
 
-          if [[ -z "$EC2_SSH_PRIVATE_KEY" ]]; then
-            echo "ERROR: GitHub secret EC2_SSH_PRIVATE_KEY is missing."
+          if [[ -z "${EC2_SSH_PRIVATE_KEY:-}" ]]; then
+            echo "ERROR: EC2_SSH_PRIVATE_KEY GitHub secret is missing."
             exit 1
           fi
 
-          printf '%s\\n' "$EC2_SSH_PRIVATE_KEY" > "$HOME/devops-key.pem"
-          chmod 400 "$HOME/devops-key.pem"
+          KEY_FILE="$HOME/devops-key.pem"
 
-          if ! ssh-keygen -y -f "$HOME/devops-key.pem" > /dev/null; then
-            echo "ERROR: EC2_SSH_PRIVATE_KEY is not a valid private key."
+          # Normalize Windows CRLF line endings and write the key securely.
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" | tr -d '\r' > "$KEY_FILE"
+          chmod 400 "$KEY_FILE"
+
+          echo "SSH secret is present."
+          echo "Private key file permissions: $(stat -c '%a' "$KEY_FILE")"
+          echo "Validating private key format..."
+
+          if ! ssh-keygen -y -f "$KEY_FILE" > /dev/null; then
+            echo "ERROR: The SSH secret was received, but its private key format is invalid."
+            echo "Check that the complete original PEM content was saved in EC2_SSH_PRIVATE_KEY."
             exit 1
           fi
 
