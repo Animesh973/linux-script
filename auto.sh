@@ -246,6 +246,9 @@ else
     echo "Public subnet already exists: $PUB1"
 fi
 
+# Ensure instances launched in this subnet receive a public IPv4 address.
+aws ec2 modify-subnet-attribute --subnet-id "$PUB1" --map-public-ip-on-launch
+
 # private subnet
 PRIV1=$(aws ec2 describe-subnets --filters "Name=tag:Name,Values=vpc1-private-subnet" --query "Subnets[0].SubnetId" --output text)
 if [ "$PRIV1" == "None" ]; then
@@ -295,7 +298,29 @@ if [ "$RT_PUB" == "None" ]; then
 else
     echo "Public route table already exists: $RT_PUB"
 fi
-aws ec2 create-route --route-table-id $RT_PUB --destination-cidr-block 0.0.0.0/0 --gateway-id $IGW > /dev/null 2>&1 || true
+
+# Make sure the public subnet is explicitly associated with this public route table.
+PUB_ASSOC=$(aws ec2 describe-route-tables --filters "Name=association.subnet-id,Values=$PUB1" --query "RouteTables[0].Associations[?SubnetId=='$PUB1'].RouteTableAssociationId | [0]" --output text)
+if [ "$PUB_ASSOC" == "None" ]; then
+    aws ec2 associate-route-table --route-table-id "$RT_PUB" --subnet-id "$PUB1" > /dev/null
+    echo "Associated public subnet $PUB1 with $RT_PUB"
+else
+    PUB_ASSOC_RT=$(aws ec2 describe-route-tables --filters "Name=association.subnet-id,Values=$PUB1" --query "RouteTables[0].RouteTableId" --output text)
+    if [ "$PUB_ASSOC_RT" != "$RT_PUB" ]; then
+        echo "Public subnet is associated with $PUB_ASSOC_RT; moving it to $RT_PUB"
+        aws ec2 disassociate-route-table --association-id "$PUB_ASSOC"
+        aws ec2 associate-route-table --route-table-id "$RT_PUB" --subnet-id "$PUB1" > /dev/null
+    fi
+fi
+
+# Create the internet route, or repair it if it points to the wrong target.
+DEFAULT_GW=$(aws ec2 describe-route-tables --route-table-ids "$RT_PUB" --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'].GatewayId | [0]" --output text)
+if [ "$DEFAULT_GW" == "None" ]; then
+    aws ec2 create-route --route-table-id "$RT_PUB" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW" > /dev/null
+elif [ "$DEFAULT_GW" != "$IGW" ]; then
+    echo "Correcting public default route from $DEFAULT_GW to $IGW"
+    aws ec2 replace-route --route-table-id "$RT_PUB" --destination-cidr-block 0.0.0.0/0 --gateway-id "$IGW"
+fi
 
 # private route table
 RT_PRIV1=$(aws ec2 describe-route-tables --filters "Name=tag:Name,Values=vpc1-private-rt" --query "RouteTables[0].RouteTableId" --output text)
@@ -376,8 +401,19 @@ fi
 
 
 # ---------- security groups ----------
-MYIP=$(curl -s https://checkip.amazonaws.com)
-echo "My public ip is $MYIP"
+# Prefer the actual SSH client address when this script is run over SSH.
+# Otherwise use the public egress IP of the machine running this script.
+CLIENT_IP="${SSH_CLIENT%% *}"
+if ! [[ "$CLIENT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    CLIENT_IP=$(curl -fsS --max-time 10 https://checkip.amazonaws.com 2>/dev/null | tr -d '[:space:]' || true)
+fi
+if ! [[ "$CLIENT_IP" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    echo "ERROR: Could not determine the IPv4 address allowed to SSH to the Bastion."
+    echo "Set SSH_ALLOWED_CIDR to your public IPv4 CIDR, for example SSH_ALLOWED_CIDR=203.0.113.10/32."
+    exit 1
+fi
+SSH_ALLOWED_CIDR="${SSH_ALLOWED_CIDR:-$CLIENT_IP/32}"
+echo "Bastion SSH will be allowed from: $SSH_ALLOWED_CIDR"
 
 SG_BASTION=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=bastion-sg" "Name=vpc-id,Values=$VPC1" --query "SecurityGroups[0].GroupId" --output text)
 if [ "$SG_BASTION" == "None" ]; then
@@ -386,7 +422,8 @@ if [ "$SG_BASTION" == "None" ]; then
 else
     echo "Bastion SG already exists: $SG_BASTION"
 fi
-aws ec2 authorize-security-group-ingress --group-id $SG_BASTION --protocol tcp --port 22 --cidr $MYIP/32 > /dev/null 2>&1 || true
+# Add the correct SSH source rule. Do not open SSH to 0.0.0.0/0.
+aws ec2 authorize-security-group-ingress --group-id "$SG_BASTION" --protocol tcp --port 22 --cidr "$SSH_ALLOWED_CIDR" > /dev/null 2>&1 || true
 # proxy port 3128 only from our two vpcs
 aws ec2 authorize-security-group-ingress --group-id $SG_BASTION --protocol tcp --port 3128 --cidr 10.0.0.0/16 > /dev/null 2>&1 || true
 aws ec2 authorize-security-group-ingress --group-id $SG_BASTION --protocol tcp --port 3128 --cidr 10.1.0.0/16 > /dev/null 2>&1 || true
@@ -508,8 +545,31 @@ for id in $BASTION $P1 $P2; do
 done
 
 echo "Waiting for instances to start..."
-aws ec2 wait instance-running --instance-ids $BASTION $P1 $P2
-aws ec2 wait instance-status-ok --instance-ids $BASTION $P1 $P2
+aws ec2 wait instance-running --instance-ids "$BASTION" "$P1" "$P2"
+aws ec2 wait instance-status-ok --instance-ids "$BASTION" "$P1" "$P2"
+
+# Ensure the intended security groups are attached even when instances are reused.
+# Existing security groups are preserved; the project group is added if missing.
+attach_security_group() {
+    local instance_id="$1" required_sg="$2"
+    local current_sgs
+    current_sgs=$(aws ec2 describe-instances --instance-ids "$instance_id" \
+        --query "Reservations[0].Instances[0].SecurityGroups[].GroupId" --output text)
+    local -a sg_list=()
+    local sg found=0
+    for sg in $current_sgs; do
+        sg_list+=("$sg")
+        [ "$sg" = "$required_sg" ] && found=1
+    done
+    if [ "$found" -eq 0 ]; then
+        sg_list+=("$required_sg")
+        aws ec2 modify-instance-attribute --instance-id "$instance_id" --groups "${sg_list[@]}"
+        echo "Attached $required_sg to $instance_id (existing groups preserved)"
+    fi
+}
+attach_security_group "$BASTION" "$SG_BASTION"
+attach_security_group "$P1" "$SG_PRIV1"
+attach_security_group "$P2" "$SG_PRIV2"
 
 # fixed public ip for bastion (elastic ip), so it does not change after stop/start
 BASTION_IP=$(aws ec2 describe-addresses --filters "Name=instance-id,Values=$BASTION" --query "Addresses[0].PublicIp" --output text)
