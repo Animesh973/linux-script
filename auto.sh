@@ -1,5 +1,5 @@
 #!/bin/bash
-# Simple script to create VPC setup in AWS
+# Create AWS VPC setup with Ubuntu 24.04 project instances
 # private servers get internet through proxy (squid) running on bastion
 # usage: ./aws_vpc_final.sh        (create)
 #        ./aws_vpc_final.sh delete (delete everything)
@@ -17,6 +17,7 @@ if echo "$DETECTED" | grep -Eq '^[a-z]+(-[a-z]+)+-[0-9]+$'; then
 fi
 export AWS_DEFAULT_REGION=$REGION
 echo "Using region: $REGION"
+echo "Project EC2 operating system: Ubuntu 24.04"
 # Reuse the existing private key. Never generate a replacement key here.
 KEY_NAME="devops-key"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -575,9 +576,43 @@ fi
 # Existing EC2 KeyName metadata cannot be renamed. Later in this script we
 # migrate the SSH authorized_keys on existing instances to devops-key.pem.
 NEW_INSTANCE=0
-AMI=$(aws ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64 --query "Parameter.Value" --output text)
+AMI=$(aws ssm get-parameter --name /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm/ebs-gp3/ami-id --query "Parameter.Value" --output text)
+echo "Ubuntu 24.04 AMI selected: $AMI"
+
+# Existing Amazon Linux instances cannot be converted in place. By default,
+# stop safely and explain how to replace only the three project instances.
+# Set REPLACE_NON_UBUNTU_INSTANCES=1 to terminate/recreate only these tagged
+# project instances as Ubuntu. The Controller is never selected here.
+ensure_ubuntu_instance() {
+    local instance_id="$1" label="$2" image_id image_name
+    [ "$instance_id" = "None" ] && return 0
+    image_id=$(aws ec2 describe-instances --instance-ids "$instance_id" --query "Reservations[0].Instances[0].ImageId" --output text)
+    image_name=$(aws ec2 describe-images --image-ids "$image_id" --query "Images[0].Name" --output text 2>/dev/null || true)
+    if [[ "$image_name" == *ubuntu* || "$image_name" == *Ubuntu* ]]; then
+        echo "$label is already Ubuntu: $instance_id"
+        return 0
+    fi
+    echo "ERROR: $label ($instance_id) is not Ubuntu (AMI: $image_name)."
+    if [ "${REPLACE_NON_UBUNTU_INSTANCES:-0}" != "1" ]; then
+        echo "To replace this project instance with Ubuntu 24.04, rerun with:"
+        echo "REPLACE_NON_UBUNTU_INSTANCES=1 ./auto.sh"
+        echo "Only tagged Bastion/Private-1/Private-2 instances will be replaced; the Controller is not touched."
+        return 2
+    fi
+    echo "Replacing only project instance $label ($instance_id) with Ubuntu 24.04..."
+    aws ec2 terminate-instances --instance-ids "$instance_id" >/dev/null
+    aws ec2 wait instance-terminated --instance-ids "$instance_id"
+    return 1
+}
 
 BASTION=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC1" "Name=tag:Name,Values=bastion" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+if ensure_ubuntu_instance "$BASTION" "Bastion"; then
+    :
+else
+    status=$?
+    [ "$status" -eq 2 ] && exit 1
+    BASTION=None
+fi
 if [ "$BASTION" == "None" ]; then
     BASTION=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PUB1 --security-group-ids $SG_BASTION --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=bastion}]" --query "Instances[0].InstanceId" --output text)
     echo "Bastion launched: $BASTION"
@@ -623,6 +658,13 @@ else
 fi
 
 P1=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC1" "Name=tag:Name,Values=private-1" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+if ensure_ubuntu_instance "$P1" "Private-1"; then
+    :
+else
+    status=$?
+    [ "$status" -eq 2 ] && exit 1
+    P1=None
+fi
 if [ "$P1" == "None" ]; then
     P1=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PRIV1 --security-group-ids $SG_PRIV1 --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=private-1}]" --query "Instances[0].InstanceId" --output text)
     echo "Private-1 launched: $P1"
@@ -633,6 +675,13 @@ else
 fi
 
 P2=$(aws ec2 describe-instances --filters "Name=vpc-id,Values=$VPC2" "Name=tag:Name,Values=private-2" "Name=instance-state-name,Values=pending,running,stopping,stopped" --query "Reservations[0].Instances[0].InstanceId" --output text)
+if ensure_ubuntu_instance "$P2" "Private-2"; then
+    :
+else
+    status=$?
+    [ "$status" -eq 2 ] && exit 1
+    P2=None
+fi
 if [ "$P2" == "None" ]; then
     P2=$(aws ec2 run-instances --image-id $AMI --instance-type t3.micro --key-name $KEY_NAME --subnet-id $PRIV2 --security-group-ids $SG_PRIV2 --iam-instance-profile Name=ec2-s3-profile --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=private-2}]" --query "Instances[0].InstanceId" --output text)
     echo "Private-2 launched: $P2"
@@ -741,16 +790,16 @@ migrate_private_instance() {
         exit 1
     }
     old_pub=$(ssh-keygen -y -f "$old_key")
-    proxy="ssh -i '$BASTION_OLD_KEY' -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -W %h:%p ec2-user@$BASTION_IP"
+    proxy="ssh -i '$BASTION_OLD_KEY' -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -W %h:%p ubuntu@$BASTION_IP"
     echo "Migrating $label SSH access from '$old_name' to '$KEY_NAME'..."
     ssh -i "$old_key" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        -o "ProxyCommand=$proxy" ec2-user@"$ip" \
+        -o "ProxyCommand=$proxy" ubuntu@"$ip" \
         "set -e; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; if ! grep -qxF '$PUBKEY' ~/.ssh/authorized_keys; then printf '%s\n' '$PUBKEY' >> ~/.ssh/authorized_keys; fi"
     # Prove the new key works before removing the old public key.
     ssh -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        -o "ProxyCommand=$proxy" ec2-user@"$ip" "echo '$label new-key login verified'"
+        -o "ProxyCommand=$proxy" ubuntu@"$ip" "echo '$label new-key login verified'"
     ssh -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        -o "ProxyCommand=$proxy" ec2-user@"$ip" \
+        -o "ProxyCommand=$proxy" ubuntu@"$ip" \
         "grep -vF '$old_pub' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp && mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 }
 
@@ -761,12 +810,12 @@ if [ "$BASTION_OLD_NAME" != "$KEY_NAME" ]; then
     BASTION_OLD_PUB=$(ssh-keygen -y -f "$BASTION_OLD_KEY")
     echo "Migrating Bastion SSH access from '$BASTION_OLD_NAME' to '$KEY_NAME'..."
     ssh -i "$BASTION_OLD_KEY" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        ec2-user@"$BASTION_IP" \
+        ubuntu@"$BASTION_IP" \
         "set -e; mkdir -p ~/.ssh; chmod 700 ~/.ssh; touch ~/.ssh/authorized_keys; chmod 600 ~/.ssh/authorized_keys; if ! grep -qxF '$PUBKEY' ~/.ssh/authorized_keys; then printf '%s\n' '$PUBKEY' >> ~/.ssh/authorized_keys; fi"
     ssh -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        ec2-user@"$BASTION_IP" "echo 'Bastion new-key login verified'"
+        ubuntu@"$BASTION_IP" "echo 'Bastion new-key login verified'"
     ssh -i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes \
-        ec2-user@"$BASTION_IP" \
+        ubuntu@"$BASTION_IP" \
         "grep -vF '$BASTION_OLD_PUB' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp && mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys"
 else
     echo "Bastion already uses $KEY_NAME"
@@ -786,14 +835,14 @@ cat >> "$TMP_CONFIG" <<EOF
 # BEGIN AWS VPC AUTOMATION HOSTS
 Host bastion
     HostName $BASTION_IP
-    User ec2-user
+    User ubuntu
     IdentityFile $KEY_FILE
     IdentitiesOnly yes
     StrictHostKeyChecking accept-new
 
 Host private1
     HostName $P1_IP
-    User ec2-user
+    User ubuntu
     IdentityFile $KEY_FILE
     IdentitiesOnly yes
     ProxyJump bastion
@@ -801,7 +850,7 @@ Host private1
 
 Host private2
     HostName $P2_IP
-    User ec2-user
+    User ubuntu
     IdentityFile $KEY_FILE
     IdentitiesOnly yes
     ProxyJump bastion
@@ -837,23 +886,23 @@ if [ "$NEW_INSTANCE" == "1" ] || [ ! -f "$HOME/.vpc_setup_done" ]; then
     fi
 
     SSH_OPT=(-i "$KEY_FILE" -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o LogLevel=ERROR)
-    PROXY="ssh -i '$KEY_FILE' -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o LogLevel=ERROR -W %h:%p ec2-user@$BASTION_IP"
+    PROXY="ssh -i '$KEY_FILE' -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -o LogLevel=ERROR -W %h:%p ubuntu@$BASTION_IP"
 
     echo "Waiting for ssh on bastion..."
     for i in $(seq 1 20); do
-        if ssh "${SSH_OPT[@]}" ec2-user@$BASTION_IP "echo ok" > /dev/null 2>&1; then
+        if ssh "${SSH_OPT[@]}" ubuntu@$BASTION_IP "echo ok" > /dev/null 2>&1; then
             break
         fi
         sleep 10
     done
 
     echo "Installing squid proxy on bastion..."
-    ssh "${SSH_OPT[@]}" ec2-user@$BASTION_IP "sudo dnf install -y squid > /dev/null 2>&1; sudo systemctl enable --now squid"
+    ssh "${SSH_OPT[@]}" ubuntu@$BASTION_IP "sudo apt-get update -y > /dev/null 2>&1 && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y squid > /dev/null 2>&1 && sudo systemctl enable --now squid"
 
     echo "Waiting for ssh on private servers..."
     for ip in $P1_IP $P2_IP; do
         for i in $(seq 1 20); do
-            if ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ec2-user@$ip "echo ok" > /dev/null 2>&1; then
+            if ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ubuntu@$ip "echo ok" > /dev/null 2>&1; then
                 break
             fi
             sleep 10
@@ -862,16 +911,17 @@ if [ "$NEW_INSTANCE" == "1" ] || [ ! -f "$HOME/.vpc_setup_done" ]; then
 
     echo "Setting proxy on private-1 and private-2..."
     for ip in $P1_IP $P2_IP; do
-        ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ec2-user@$ip "
+        ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ubuntu@$ip "
             echo 'export http_proxy=http://$BASTION_PRIV:3128' | sudo tee /etc/profile.d/proxy.sh > /dev/null
             echo 'export https_proxy=http://$BASTION_PRIV:3128' | sudo tee -a /etc/profile.d/proxy.sh > /dev/null
             echo 'export no_proxy=169.254.169.254,localhost,127.0.0.1' | sudo tee -a /etc/profile.d/proxy.sh > /dev/null
-            grep -q '^proxy=' /etc/dnf/dnf.conf || echo 'proxy=http://$BASTION_PRIV:3128' | sudo tee -a /etc/dnf/dnf.conf > /dev/null
+            echo 'Acquire::http::Proxy "http://$BASTION_PRIV:3128";' | sudo tee /etc/apt/apt.conf.d/90proxy > /dev/null
+            echo 'Acquire::https::Proxy "http://$BASTION_PRIV:3128";' | sudo tee -a /etc/apt/apt.conf.d/90proxy > /dev/null
         "
     done
 
     # test from private-2 (vpc2)
-    CODE=$(ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ec2-user@$P2_IP "curl -s -m 15 -o /dev/null -w '%{http_code}' -x http://$BASTION_PRIV:3128 https://www.google.com" || true)
+    CODE=$(ssh "${SSH_OPT[@]}" -o "ProxyCommand=$PROXY" ubuntu@$P2_IP "curl -s -m 15 -o /dev/null -w '%{http_code}' -x http://$BASTION_PRIV:3128 https://www.google.com" || true)
     if [ "$CODE" == "200" ]; then
         echo "Internet test from private-2 (vpc2): OK"
     else
@@ -906,5 +956,5 @@ echo "Instances: $BASTION $P1 $P2"
 echo ""
 echo "After login on private servers:"
 echo "curl https://www.google.com        (internet through bastion proxy)"
-echo "sudo dnf install -y git            (package install works)"
+echo "sudo apt-get install -y git        (package install works)"
 echo "aws s3 ls                          (s3 works)"

@@ -83,18 +83,33 @@ for VPC in "${VPCS[@]}"; do
     fi
 done
 
-# Delete VPC endpoints and wait for their network interfaces to disappear.
+# Delete VPC endpoints and wait until AWS finishes removing them.
 for VPC in "${VPCS[@]}"; do
-    log "Checking VPC endpoints in $VPC"
     ENDPOINT_IDS="$(aws_cmd ec2 describe-vpc-endpoints \
         --filters "Name=vpc-id,Values=$VPC" \
         --query 'VpcEndpoints[?State!=`deleted`].VpcEndpointId' --output text)"
 
     if ! is_empty "$ENDPOINT_IDS"; then
         read -r -a IDS <<< "$ENDPOINT_IDS"
-        log "Deleting VPC endpoints: ${IDS[*]}"
+        log "Requesting deletion of VPC endpoints: ${IDS[*]}"
         aws_cmd ec2 delete-vpc-endpoints --vpc-endpoint-ids "${IDS[@]}" || \
-            warn "One or more VPC endpoint delete requests returned an error; checking again later."
+            warn "Some VPC endpoint delete requests failed; the wait/check will show what remains."
+    fi
+
+    for WAIT_ATTEMPT in $(seq 1 30); do
+        REMAINING_ENDPOINTS="$(aws_cmd ec2 describe-vpc-endpoints \
+            --filters "Name=vpc-id,Values=$VPC" \
+            --query 'VpcEndpoints[?State!=`deleted`].VpcEndpointId' --output text)"
+        if is_empty "$REMAINING_ENDPOINTS"; then
+            log "VPC endpoints are removed from $VPC."
+            break
+        fi
+        log "Waiting for VPC endpoints to finish deleting in $VPC: $REMAINING_ENDPOINTS"
+        sleep 10
+    done
+
+    if ! is_empty "${REMAINING_ENDPOINTS:-}"; then
+        warn "VPC endpoints are still present in $VPC: $REMAINING_ENDPOINTS"
     fi
 done
 
@@ -118,7 +133,7 @@ for VPC in "${VPCS[@]}"; do
     done
 done
 
-# Delete NAT gateways before subnets. This also removes their requester-managed ENIs.
+# Delete NAT gateways and wait for asynchronous deletion to finish before deleting subnets.
 for VPC in "${VPCS[@]}"; do
     NAT_IDS="$(aws_cmd ec2 describe-nat-gateways \
         --filter "Name=vpc-id,Values=$VPC" \
@@ -128,10 +143,26 @@ for VPC in "${VPCS[@]}"; do
     if ! is_empty "$NAT_IDS"; then
         read -r -a IDS <<< "$NAT_IDS"
         for NAT_ID in "${IDS[@]}"; do
-            log "Deleting NAT Gateway $NAT_ID in $VPC"
+            log "Requesting deletion of NAT Gateway $NAT_ID in $VPC"
             aws_cmd ec2 delete-nat-gateway --nat-gateway-id "$NAT_ID" || \
                 warn "Could not start deletion of NAT Gateway $NAT_ID."
         done
+    fi
+
+    for WAIT_ATTEMPT in $(seq 1 40); do
+        REMAINING_NATS="$(aws_cmd ec2 describe-nat-gateways \
+            --filter "Name=vpc-id,Values=$VPC" \
+            --query 'NatGateways[?State!=`deleted`].NatGatewayId' --output text)"
+        if is_empty "$REMAINING_NATS"; then
+            log "NAT Gateways are deleted from $VPC."
+            break
+        fi
+        log "Waiting for NAT Gateway deletion in $VPC: $REMAINING_NATS"
+        sleep 10
+    done
+
+    if ! is_empty "${REMAINING_NATS:-}"; then
+        warn "NAT Gateways are still present/deleting in $VPC: $REMAINING_NATS"
     fi
 done
 
@@ -196,7 +227,8 @@ for VPC in "${VPCS[@]}"; do
     done
 done
 
-# Delete project subnets, then custom route tables, then Internet Gateways.
+# Delete subnets first, then every custom route table (including unassociated ones).
+# AWS automatically removes the main route table when the VPC itself is deleted.
 for VPC in "${VPCS[@]}"; do
     SUBNET_IDS="$(aws_cmd ec2 describe-subnets \
         --filters "Name=vpc-id,Values=$VPC" \
@@ -206,20 +238,32 @@ for VPC in "${VPCS[@]}"; do
         read -r -a IDS <<< "$SUBNET_IDS"
         for SUBNET_ID in "${IDS[@]}"; do
             log "Deleting subnet $SUBNET_ID"
-            aws_cmd ec2 delete-subnet --subnet-id "$SUBNET_ID" \
-                || warn "Could not delete subnet $SUBNET_ID; it may still contain a managed resource."
+            aws_cmd ec2 delete-subnet --subnet-id "$SUBNET_ID" || \
+                warn "Could not delete subnet $SUBNET_ID; a resource may still be using it."
         done
     fi
 
+    # Re-check all route tables. Do not filter by associations: a custom route
+    # table with zero associations can still prevent DeleteVpc.
     ROUTE_TABLE_IDS="$(aws_cmd ec2 describe-route-tables \
         --filters "Name=vpc-id,Values=$VPC" \
-        --query 'RouteTables[?Associations[?Main!=`true`]].RouteTableId' \
-        --output text)"
+        --query 'RouteTables[].RouteTableId' --output text)"
 
     if ! is_empty "$ROUTE_TABLE_IDS"; then
-        read -r -a IDS <<< "$ROUTE_TABLE_IDS"
-        for RT_ID in "${IDS[@]}"; do
-            log "Disassociating and deleting custom route table $RT_ID"
+        read -r -a RT_IDS <<< "$ROUTE_TABLE_IDS"
+
+        for RT_ID in "${RT_IDS[@]}"; do
+            MAIN_ASSOC="$(aws_cmd ec2 describe-route-tables \
+                --route-table-ids "$RT_ID" \
+                --query 'RouteTables[0].Associations[?Main==`true`].Main | [0]' \
+                --output text)"
+
+            if [[ "$MAIN_ASSOC" == "True" || "$MAIN_ASSOC" == "true" ]]; then
+                log "Keeping main route table $RT_ID; AWS deletes it with the VPC."
+                continue
+            fi
+
+            log "Cleaning custom route table $RT_ID"
 
             ASSOC_IDS="$(aws_cmd ec2 describe-route-tables \
                 --route-table-ids "$RT_ID" \
@@ -229,14 +273,53 @@ for VPC in "${VPCS[@]}"; do
             if ! is_empty "$ASSOC_IDS"; then
                 read -r -a A_IDS <<< "$ASSOC_IDS"
                 for ASSOC_ID in "${A_IDS[@]}"; do
+                    log "Disassociating route table association $ASSOC_ID"
                     aws_cmd ec2 disassociate-route-table \
-                        --association-id "$ASSOC_ID" >/dev/null 2>&1 || true
+                        --association-id "$ASSOC_ID" || \
+                        warn "Could not disassociate $ASSOC_ID; route table deletion will be retried."
                 done
             fi
 
-            aws_cmd ec2 delete-route-table --route-table-id "$RT_ID" \
-                || warn "Could not delete route table $RT_ID."
+            if aws_cmd ec2 delete-route-table --route-table-id "$RT_ID"; then
+                log "Deleted custom route table $RT_ID"
+            else
+                warn "Could not delete custom route table $RT_ID on first attempt."
+            fi
         done
+    fi
+
+    # Verify that no custom route tables remain before attempting DeleteVpc.
+    REMAINING_CUSTOM_RTS=""
+    for CHECK_ATTEMPT in $(seq 1 3); do
+        ALL_RT_IDS="$(aws_cmd ec2 describe-route-tables \
+            --filters "Name=vpc-id,Values=$VPC" \
+            --query 'RouteTables[].RouteTableId' --output text)"
+        REMAINING_CUSTOM_RTS=""
+
+        if ! is_empty "$ALL_RT_IDS"; then
+            read -r -a CHECK_RT_IDS <<< "$ALL_RT_IDS"
+            for CHECK_RT_ID in "${CHECK_RT_IDS[@]}"; do
+                CHECK_MAIN="$(aws_cmd ec2 describe-route-tables \
+                    --route-table-ids "$CHECK_RT_ID" \
+                    --query 'RouteTables[0].Associations[?Main==`true`].Main | [0]' \
+                    --output text)"
+                if [[ "$CHECK_MAIN" != "True" && "$CHECK_MAIN" != "true" ]]; then
+                    REMAINING_CUSTOM_RTS+="${CHECK_RT_ID} "
+                    aws_cmd ec2 delete-route-table --route-table-id "$CHECK_RT_ID" \
+                        >/dev/null 2>&1 || true
+                fi
+            done
+        fi
+
+        [[ -z "$REMAINING_CUSTOM_RTS" ]] && break
+        log "Retrying deletion of remaining custom route tables: $REMAINING_CUSTOM_RTS"
+        sleep "$SLEEP_SECONDS"
+    done
+
+    if [[ -n "$REMAINING_CUSTOM_RTS" ]]; then
+        warn "Custom route tables still remain in $VPC: $REMAINING_CUSTOM_RTS"
+    else
+        log "No custom route tables remain in $VPC."
     fi
 
     IGW_IDS="$(aws_cmd ec2 describe-internet-gateways \
@@ -318,6 +401,37 @@ for VPC in "${VPCS[@]}"; do
             --query 'NatGateways[?State!=`deleted`].NatGatewayId' --output text)"
         if ! is_empty "$NAT_IDS"; then
             warn "NAT Gateway(s) still exist in $VPC: $NAT_IDS"
+        fi
+
+        # Re-scan all route tables after a failed VPC deletion. Delete every
+        # custom table, including tables that have no subnet association.
+        ALL_RT_IDS="$(aws_cmd ec2 describe-route-tables \
+            --filters "Name=vpc-id,Values=$VPC" \
+            --query 'RouteTables[].RouteTableId' --output text)"
+        if ! is_empty "$ALL_RT_IDS"; then
+            read -r -a CHECK_RT_IDS <<< "$ALL_RT_IDS"
+            for CHECK_RT_ID in "${CHECK_RT_IDS[@]}"; do
+                CHECK_MAIN="$(aws_cmd ec2 describe-route-tables \
+                    --route-table-ids "$CHECK_RT_ID" \
+                    --query 'RouteTables[0].Associations[?Main==`true`].Main | [0]' \
+                    --output text)"
+                if [[ "$CHECK_MAIN" != "True" && "$CHECK_MAIN" != "true" ]]; then
+                    ASSOC_IDS="$(aws_cmd ec2 describe-route-tables \
+                        --route-table-ids "$CHECK_RT_ID" \
+                        --query 'RouteTables[0].Associations[?Main!=`true`].RouteTableAssociationId' \
+                        --output text)"
+                    if ! is_empty "$ASSOC_IDS"; then
+                        read -r -a A_IDS <<< "$ASSOC_IDS"
+                        for ASSOC_ID in "${A_IDS[@]}"; do
+                            aws_cmd ec2 disassociate-route-table \
+                                --association-id "$ASSOC_ID" \
+                                >/dev/null 2>&1 || true
+                        done
+                    fi
+                    aws_cmd ec2 delete-route-table --route-table-id "$CHECK_RT_ID" \
+                        >/dev/null 2>&1 || true
+                fi
+            done
         fi
 
         # Show remaining ENIs. Requester-managed ENIs must be removed by deleting
