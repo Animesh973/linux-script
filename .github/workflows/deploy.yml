@@ -18,15 +18,34 @@ permissions:
 jobs:
   infrastructure:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      AWS_DEFAULT_REGION: ap-southeast-2
+      EXPECTED_AWS_ACCOUNT_ID: "228619515208"
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
       - name: Validate Shell Scripts
+        shell: bash
         run: |
+          set -Eeuo pipefail
+
+          if [[ ! -f auto.sh ]]; then
+            echo "ERROR: auto.sh was not found in the repository root."
+            exit 1
+          fi
+
+          if [[ ! -f destroy.sh ]]; then
+            echo "ERROR: destroy.sh was not found in the repository root."
+            exit 1
+          fi
+
           bash -n auto.sh
           bash -n destroy.sh
+          echo "Both shell scripts passed syntax validation."
 
       - name: Configure AWS Credentials
         uses: aws-actions/configure-aws-credentials@v6
@@ -35,31 +54,62 @@ jobs:
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-region: ap-southeast-2
 
-      - name: Verify AWS Authentication
-        run: aws sts get-caller-identity
+      - name: Verify AWS Account
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Checking AWS credentials and target account..."
+
+          aws sts get-caller-identity
+
+          ACTUAL_AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+          if [[ "$ACTUAL_AWS_ACCOUNT_ID" != "$EXPECTED_AWS_ACCOUNT_ID" ]]; then
+            echo "ERROR: The workflow is connected to the wrong AWS account."
+            echo "Expected account: $EXPECTED_AWS_ACCOUNT_ID"
+            echo "Actual account:   $ACTUAL_AWS_ACCOUNT_ID"
+            exit 1
+          fi
+
+          echo "AWS account verification successful: $ACTUAL_AWS_ACCOUNT_ID"
 
       - name: Prepare Private SSH Key
         if: ${{ inputs.action == 'create' }}
+        shell: bash
         env:
           EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
         run: |
-          if [ -z "$EC2_SSH_PRIVATE_KEY" ]; then
-            echo "EC2_SSH_PRIVATE_KEY secret is missing."
+          set -Eeuo pipefail
+          umask 077
+
+          if [[ -z "$EC2_SSH_PRIVATE_KEY" ]]; then
+            echo "ERROR: GitHub secret EC2_SSH_PRIVATE_KEY is missing."
             exit 1
           fi
 
           printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > "$HOME/devops-key.pem"
           chmod 400 "$HOME/devops-key.pem"
-          ssh-keygen -y -f "$HOME/devops-key.pem" > /dev/null
+
+          if ! ssh-keygen -y -f "$HOME/devops-key.pem" > /dev/null; then
+            echo "ERROR: EC2_SSH_PRIVATE_KEY is not a valid private key."
+            exit 1
+          fi
+
+          echo "SSH private key is ready."
 
       - name: Execute Create Script
         if: ${{ inputs.action == 'create' }}
+        shell: bash
         run: |
+          set -Eeuo pipefail
           chmod +x auto.sh
           bash auto.sh
 
       - name: Execute Destroy Script
         if: ${{ inputs.action == 'destroy' }}
+        shell: bash
         run: |
+          set -Eeuo pipefail
           chmod +x destroy.sh
           bash destroy.sh
