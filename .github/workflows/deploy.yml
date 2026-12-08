@@ -106,39 +106,20 @@ jobs:
 
           echo "SSH private key is ready."
 
-      - name: Get GitHub Actions Runner Public IP
-        if: ${{ inputs.action == 'create' }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          RUNNER_IP=$(curl -4fsS https://api.ipify.org)
-
-          if [[ ! "$RUNNER_IP" =~ ^([0-9]{1,3}\\.){3}[0-9]{1,3}$ ]]; then
-            echo "ERROR: Could not determine a valid GitHub Actions runner IPv4 address."
-            exit 1
-          fi
-
-          SSH_ALLOWED_CIDR="${RUNNER_IP}/32"
-
-          echo "GitHub Actions runner public IP: $RUNNER_IP"
-          echo "SSH allowlist CIDR: $SSH_ALLOWED_CIDR"
-
-          # Pass the runner's current public IP to auto.sh in the next step.
-          echo "SSH_ALLOWED_CIDR=$SSH_ALLOWED_CIDR" >> "$GITHUB_ENV"
-
       - name: Execute Create Script
         if: ${{ inputs.action == 'create' }}
         shell: bash
+        env:
+          SSH_ALLOWED_CIDR: ${{ secrets.SSH_ALLOWED_CIDR }}
         run: |
           set -Eeuo pipefail
 
           if [[ -z "${SSH_ALLOWED_CIDR:-}" ]]; then
-            echo "ERROR: Could not set SSH_ALLOWED_CIDR for this runner."
+            echo "ERROR: SSH_ALLOWED_CIDR GitHub secret is missing."
             exit 1
           fi
 
-          echo "Allowing SSH from this GitHub Actions runner: $SSH_ALLOWED_CIDR"
+          echo "SSH access CIDR is configured."
 
           chmod +x auto.sh
           bash auto.sh
