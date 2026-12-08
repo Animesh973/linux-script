@@ -22,7 +22,7 @@ jobs:
 
     env:
       AWS_DEFAULT_REGION: ap-southeast-2
-      EXPECTED_AWS_ACCOUNT_ID: "228619515208"
+      EXPECTED_AWS_ACCOUNT_ID: "272037674678"
 
     steps:
       - name: Checkout Repository
