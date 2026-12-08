@@ -98,11 +98,21 @@ jobs:
 
           echo "SSH private key is ready."
 
-      - name: Execute Create Script
+        - name: Execute Create Script
         if: ${{ inputs.action == 'create' }}
         shell: bash
+        env:
+          SSH_ALLOWED_CIDR: ${{ secrets.SSH_ALLOWED_CIDR }}
         run: |
           set -Eeuo pipefail
+
+          if [[ -z "${SSH_ALLOWED_CIDR:-}" ]]; then
+            echo "ERROR: SSH_ALLOWED_CIDR GitHub secret is missing."
+            exit 1
+          fi
+
+          echo "SSH access CIDR is configured."
+
           chmod +x auto.sh
           bash auto.sh
 
