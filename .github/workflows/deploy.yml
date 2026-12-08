@@ -73,6 +73,34 @@ jobs:
           fi
 
           echo "AWS account verification successful: $ACTUAL_AWS_ACCOUNT_ID"
+      
+      - name: Check SSH Key Secret Format      
+        if: ${{ inputs.action == 'create' }}
+        shell: bash
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          set -Eeuo pipefail
+
+          if [[ -z "${EC2_SSH_PRIVATE_KEY:-}" ]]; then
+            echo "SSH secret is empty."
+            exit 1
+          fi
+
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" > /tmp/key-check.pem
+
+          echo "SSH secret is present."
+          echo "First line:"
+          head -n 1 /tmp/key-check.pem
+
+          echo "Last line:"
+          tail -n 1 /tmp/key-check.pem
+
+          echo "File size:"
+          wc -c < /tmp/key-check.pem
+
+          echo "Checking key format..."
+          ssh-keygen -y -f /tmp/key-check.pem > /dev/null
 
       - name: Prepare Private SSH Key
         if: ${{ inputs.action == 'create' }}
